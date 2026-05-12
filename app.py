@@ -418,16 +418,131 @@ st.header("5) STUDENT ADDITIONS — MODELING")
 st.info("Paste your modeling work below this marker in app.py. Create a DataFrame named results_df with your metrics.")
 results_df = None
 
-st.code(
-    """
-# STUDENT ADDITIONS — MODELING
-# Paste your own time-based split, model fitting, predictions, and metrics here.
-# Required for grading evidence:
-# results_df = pd.DataFrame([...])
-# Example columns: model, split_type, MAE, RMSE, MAPE, notes
-""",
-    language="python",
+# --- STUDENT ADDITION: time-based modeling comparison ---
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import Ridge
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+
+results_df = None
+predictions_df = None
+
+st.subheader("Modeling comparison")
+
+run_modeling = st.checkbox(
+    "Run modeling comparison",
+    value=False,
+    help="Keep this checked before exporting submission.json so the metrics table is included.",
 )
+
+if len(X) >= 1000:
+    max_model_rows = st.slider(
+        "Maximum rows used for modeling",
+        min_value=1000,
+        max_value=int(min(len(X), 100000)),
+        value=int(min(len(X), 50000)),
+        step=1000,
+        help="Using the most recent rows keeps the app fast on Streamlit Cloud.",
+    )
+else:
+    max_model_rows = int(len(X))
+
+def make_metric_row(model_name, y_true, y_pred, train_rows, test_rows):
+    y_true_arr = np.asarray(y_true, dtype=float)
+    y_pred_arr = np.asarray(y_pred, dtype=float)
+    denom = np.maximum(np.abs(y_true_arr), 1e-9)
+
+    return {
+        "model": model_name,
+        "split_type": "time-based 80/20 holdout",
+        "train_rows": int(train_rows),
+        "test_rows": int(test_rows),
+        "MAE": float(mean_absolute_error(y_true_arr, y_pred_arr)),
+        "RMSE": float(np.sqrt(mean_squared_error(y_true_arr, y_pred_arr))),
+        "MAPE_pct": float(np.mean(np.abs((y_true_arr - y_pred_arr) / denom)) * 100),
+        "R2": float(r2_score(y_true_arr, y_pred_arr)) if len(y_true_arr) > 1 else np.nan,
+        "notes": "Forecasts y_target using baseline lag/calendar features.",
+    }
+
+if run_modeling:
+    if len(X) < 50:
+        st.warning("Not enough feature rows for a reliable time-based train/test split.")
+    else:
+        # Use the most recent rows so training stays fast and the split is chronological.
+        X_model = X.tail(max_model_rows).reset_index(drop=True)
+        y_model = y.tail(max_model_rows).reset_index(drop=True)
+        model_times = feature_table[timestamp_col].tail(max_model_rows).reset_index(drop=True)
+
+        split_idx = int(len(X_model) * 0.80)
+
+        X_train = X_model.iloc[:split_idx]
+        X_test = X_model.iloc[split_idx:]
+        y_train = y_model.iloc[:split_idx]
+        y_test = y_model.iloc[split_idx:]
+        test_times = model_times.iloc[split_idx:].reset_index(drop=True)
+
+        metric_rows = []
+
+        # Model 1: simple persistence baseline.
+        lag1_pred = X_test["lag_1"].to_numpy()
+        metric_rows.append(
+            make_metric_row(
+                "Naive lag_1 baseline",
+                y_test,
+                lag1_pred,
+                len(X_train),
+                len(X_test),
+            )
+        )
+
+        # Model 2 and 3: lightweight sklearn models.
+        candidate_models = {
+            "Ridge regression": make_pipeline(StandardScaler(), Ridge(alpha=1.0)),
+            "Random forest small": RandomForestRegressor(
+                n_estimators=30,
+                max_depth=10,
+                min_samples_leaf=5,
+                random_state=42,
+                n_jobs=-1,
+            ),
+        }
+
+        predictions_df = pd.DataFrame(
+            {
+                "timestamp": test_times,
+                "actual": y_test.to_numpy(),
+                "Naive lag_1 baseline": lag1_pred,
+            }
+        )
+
+        for model_name, model in candidate_models.items():
+            with st.spinner(f"Training {model_name}..."):
+                model.fit(X_train, y_train)
+                y_pred = model.predict(X_test)
+
+            metric_rows.append(
+                make_metric_row(
+                    model_name,
+                    y_test,
+                    y_pred,
+                    len(X_train),
+                    len(X_test),
+                )
+            )
+            predictions_df[model_name] = y_pred
+
+        results_df = pd.DataFrame(metric_rows).sort_values("RMSE").reset_index(drop=True)
+
+        st.write(
+            f"Time-based split used: first {len(X_train):,} rows for training, "
+            f"last {len(X_test):,} rows for testing."
+        )
+        st.write(f"Best model by RMSE: **{results_df.iloc[0]['model']}**")
+
+        st.subheader("Actual vs predicted preview")
+        plot_df = predictions_df.set_index("timestamp").tail(300)
+        st.line_chart(plot_df)
 
 if isinstance(results_df, pd.DataFrame):
     st.subheader("Metrics table")
